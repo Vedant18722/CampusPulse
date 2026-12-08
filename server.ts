@@ -53,11 +53,24 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      '/assets',
+      express.static(path.join(distDir, 'assets'), {
+        maxAge: '1y',
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distDir, {
+        index: false,
+        maxAge: '1h',
+      })
+    );
     // Nested-route SPA fallback (excluding /api/*)
     app.get(/^(?!\/api(?:\/|$)).*/, (_req, res) => {
       const indexHtml = path.join(distDir, 'index.html');
       if (fs.existsSync(indexHtml)) {
+        res.setHeader('Cache-Control', 'no-cache');
         res.sendFile(indexHtml);
       } else {
         res.status(404).send('Production build not found. Run npm run build first.');

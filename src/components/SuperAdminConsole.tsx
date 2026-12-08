@@ -7,6 +7,7 @@ import type {
   PublicUser,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import { ConfirmDialog, formatDateTime, InlineAlert, LoadingTableSkeleton } from './UiPrimitives';
 
@@ -72,8 +73,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       if (showToast) {
         pushToast('Platform governance metrics refreshed.', 'info');
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to load platform console.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to load platform console.');
       setError(msg);
       if (showToast) pushToast(msg, 'error');
     } finally {
@@ -100,8 +101,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       setSuccess(msg);
       pushToast(msg, 'success');
       await loadAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to register college.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to register college.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -118,8 +119,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       setConfirmSuspendCollege(null);
       pushToast(`College status updated to ${next}.`, 'success');
       await loadAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update college status.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update college status.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -142,8 +143,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       setSuccess(msg);
       pushToast(msg, 'success');
       await loadAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to review onboarding request.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to review onboarding request.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -170,8 +171,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       setSuccess(msg);
       pushToast(msg, 'success');
       await loadAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to create college admin.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to create college admin.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -188,8 +189,8 @@ export function SuperAdminConsole({ isDemoAccount }: { isDemoAccount: boolean })
       setConfirmSuspendAdmin(null);
       pushToast(`Administrator status updated to ${next}.`, 'success');
       await loadAll();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update administrator status.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update administrator status.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {

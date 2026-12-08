@@ -88,7 +88,11 @@ export function ThemeToggle({
   const { preference, resolvedTheme, setPreference, toggleTheme } = useTheme();
 
   if (variant === 'segmented') {
-    const options: { value: ThemePreference; label: string; Icon: React.ComponentType<any> }[] = [
+    const options: {
+      value: ThemePreference;
+      label: string;
+      Icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
+    }[] = [
       { value: 'light', label: 'Light', Icon: Sun },
       { value: 'dark', label: 'Dark', Icon: Moon },
       { value: 'system', label: 'System', Icon: Monitor },

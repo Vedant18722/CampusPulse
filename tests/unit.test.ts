@@ -13,6 +13,7 @@ import {
 import {
   analyzeIssueWithGemini,
   chatWithCampusAssistant,
+  clearGeminiCaches,
   parseAndValidateAiAnalysisJson,
   sanitizeTextForAi,
 } from '../server/services/geminiService.ts';
@@ -21,8 +22,10 @@ import {
   resolveSafeUploadPath,
   validateImageBuffer,
 } from '../server/services/security.ts';
+import { TenantCache } from '../server/services/tenantCache.ts';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getErrorMessage, isAbortError } from '../src/lib/errors.ts';
 import { DEFAULT_PRIORITY_CONFIG } from '../src/shared/types.ts';
 import {
   isValidEmail,
@@ -792,6 +795,107 @@ describe('Frontend Interactive Controls Static Audit', () => {
     expect(deadControls).toEqual([]);
   });
 });
+
+describe('TenantCache Multi-College Isolation & Invalidation', () => {
+  it('strictly isolates cached values by collegeId and invalidates only target tenant', () => {
+    const cache = new TenantCache({ maxEntries: 10, defaultTtlMs: 30_000 });
+    cache.set('col-alpha', 'metadata', { collegeName: 'Alpha' });
+    cache.set('col-beta', 'metadata', { collegeName: 'Beta' });
+
+    expect(cache.get<{ collegeName: string }>('col-alpha', 'metadata')?.collegeName).toBe('Alpha');
+    expect(cache.get<{ collegeName: string }>('col-beta', 'metadata')?.collegeName).toBe('Beta');
+
+    cache.invalidateCollege('col-alpha');
+    expect(cache.get('col-alpha', 'metadata')).toBeUndefined();
+    expect(cache.get<{ collegeName: string }>('col-beta', 'metadata')?.collegeName).toBe('Beta');
+  });
+
+  it('evicts oldest entry when bounded capacity is exceeded', () => {
+    const cache = new TenantCache({ maxEntries: 2, defaultTtlMs: 30_000 });
+    cache.set('c1', 'analytics', { v: 1 });
+    cache.set('c2', 'analytics', { v: 2 });
+    cache.set('c3', 'analytics', { v: 3 });
+
+    expect(cache.size).toBe(2);
+    expect(cache.get('c1', 'analytics')).toBeUndefined();
+    expect(cache.get<{ v: number }>('c2', 'analytics')?.v).toBe(2);
+    expect(cache.get<{ v: number }>('c3', 'analytics')?.v).toBe(3);
+  });
+});
+
+describe('Type-Safe Error Extraction Helpers', () => {
+  it('extracts messages cleanly from unknown errors without any casts', () => {
+    expect(getErrorMessage(new Error('Database busy'), 'fallback')).toBe('Database busy');
+    expect(getErrorMessage('Direct failure string', 'fallback')).toBe('Direct failure string');
+    expect(getErrorMessage({ message: 'Structured API error' }, 'fallback')).toBe('Structured API error');
+    expect(getErrorMessage(null, 'fallback')).toBe('fallback');
+    expect(getErrorMessage(42, 'fallback')).toBe('fallback');
+  });
+
+  it('detects AbortError cleanly for request cancellation', () => {
+    const abortErr = new Error('The operation was aborted.');
+    abortErr.name = 'AbortError';
+    expect(isAbortError(abortErr)).toBe(true);
+    expect(isAbortError(new Error('Network down'))).toBe(false);
+  });
+});
+
+describe('Gemini AI Caching & In-Flight Request Deduplication', () => {
+  it('deduplicates concurrent and repeated identical text triage calls without caching image uploads', async () => {
+    clearGeminiCaches();
+    let callCount = 0;
+    const mockClient = {
+      async generateJson() {
+        callCount += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return JSON.stringify({
+          suggestedCategory: 'HVAC',
+          suggestedDepartment: 'Mechanical Maintenance',
+          suggestedSeverity: 'HIGH',
+          suggestedAction: 'Inspect thermostat and chilled water valve.',
+          explanation: 'Reported classroom overheating indicates HVAC valve issue.',
+          confidence: 0.91,
+          safetyConcern: false,
+        });
+      },
+    };
+
+    const payload = {
+      title: 'Classroom 204 AC blowing warm air',
+      description: 'Temperature reached 31C during morning lecture.',
+      reportedCategory: 'HVAC' as const,
+      buildingName: 'Science Hall',
+      locationDetails: 'Floor 2 Room 204',
+      availableDepartments: ['Mechanical Maintenance', 'Electrical Maintenance'],
+      clientOverride: mockClient,
+    };
+
+    // Concurrent identical requests share a single in-flight upstream call
+    const [first, second] = await Promise.all([
+      analyzeIssueWithGemini(payload),
+      analyzeIssueWithGemini(payload),
+    ]);
+    expect(first.status).toBe('COMPLETED');
+    expect(second.status).toBe('COMPLETED');
+    expect(callCount).toBe(1);
+
+    // Subsequent identical text request hits bounded TTL cache
+    const third = await analyzeIssueWithGemini(payload);
+    expect(third.status).toBe('COMPLETED');
+    expect(callCount).toBe(1);
+
+    // Image-bearing analysis always bypasses text cache
+    const withImage = await analyzeIssueWithGemini({
+      ...payload,
+      image: { buffer: Buffer.from([0x89, 0x50, 0x4e, 0x47]), mimeType: 'image/png' },
+    });
+    expect(withImage.status).toBe('COMPLETED');
+    expect(withImage.imageAnalyzed).toBe(true);
+    expect(callCount).toBe(2);
+    clearGeminiCaches();
+  });
+});
+
 
 
 

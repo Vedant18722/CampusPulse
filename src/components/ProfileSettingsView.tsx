@@ -3,6 +3,7 @@ import { Bell, Eye, EyeOff, KeyRound, Loader2, Palette, ShieldCheck, User as Use
 import type { Department, NotificationPreferences, PublicUser } from '../shared/types';
 import { validatePasswordStrength } from '../shared/validation';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { ThemeToggle } from '../lib/theme';
 import { useToast } from './ToastProvider';
 import { formatRole, InlineAlert } from './UiPrimitives';
@@ -83,8 +84,8 @@ export function ProfileSettingsView({
       const msg = 'Account profile updated and saved.';
       setProfileSuccess(msg);
       pushToast(msg, 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update profile.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update profile.');
       setProfileError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -118,8 +119,8 @@ export function ProfileSettingsView({
       setConfirmPassword('');
       setPasswordSuccess(res.message);
       pushToast('Password changed successfully.', 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to change password.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to change password.');
       setPasswordError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -135,8 +136,8 @@ export function ProfileSettingsView({
       const res = await api.updateNotificationPreferences(prefs);
       onNotificationPreferencesUpdated(res.preferences);
       pushToast('Notification preferences saved.', 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to save notification preferences.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to save notification preferences.');
       setPrefsError(msg);
       pushToast(msg, 'error');
     } finally {

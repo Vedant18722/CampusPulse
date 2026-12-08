@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Bot, Loader2, Send, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react';
 import type { AssistantMessage, PublicUser } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import { ConfirmDialog, formatDateTime, formatRole, InlineAlert } from './UiPrimitives';
 
@@ -81,8 +82,8 @@ export function CampusAssistantPanel({ open, onClose, user }: CampusAssistantPan
       .then((res) => {
         if (active) setMessages(res.messages);
       })
-      .catch((err: any) => {
-        if (active) setError(err?.message || 'Unable to load conversation history.');
+      .catch((err: unknown) => {
+        if (active) setError(getErrorMessage(err, 'Unable to load conversation history.'));
       })
       .finally(() => {
         if (active) setLoadingHistory(false);
@@ -113,8 +114,8 @@ export function CampusAssistantPanel({ open, onClose, user }: CampusAssistantPan
     try {
       const res = await api.sendAssistantMessage(trimmed);
       setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
-    } catch (err: any) {
-      const msg = err?.message || 'Campus AI Assistant could not respond right now.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Campus AI Assistant could not respond right now.');
       setError(msg);
       if (!textToSend) setInput(trimmed);
     } finally {
@@ -131,8 +132,8 @@ export function CampusAssistantPanel({ open, onClose, user }: CampusAssistantPan
       setMessages([]);
       setConfirmClearOpen(false);
       pushToast('Assistant conversation history cleared.', 'info');
-    } catch (err: any) {
-      setError(err?.message || 'Unable to clear conversation history.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to clear conversation history.'));
     } finally {
       setClearing(false);
     }

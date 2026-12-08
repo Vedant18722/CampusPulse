@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, type HealthInfo } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { ThemeToggle } from '../lib/theme';
 import { isValidEmail } from '../shared/validation';
 import { CampusPulseLogo } from './CampusPulseLogo';
@@ -131,8 +132,8 @@ export function LandingPage({ onOpenAuth }: LandingPageProps) {
       setCEmail('');
       setCMessage('');
       pushToast(res.message || 'Your campus inquiry has been submitted.', 'success');
-    } catch (err: any) {
-      setCError(err?.message || 'Unable to submit your inquiry right now. Please try again.');
+    } catch (err: unknown) {
+      setCError(getErrorMessage(err, 'Unable to submit your inquiry right now. Please try again.'));
     } finally {
       setCSubmitting(false);
     }

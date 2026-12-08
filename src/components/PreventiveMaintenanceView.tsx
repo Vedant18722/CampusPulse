@@ -22,6 +22,7 @@ import {
   type PublicUser,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import {
   ConfirmDialog,
@@ -127,8 +128,8 @@ export function PreventiveMaintenanceView({
       if (!silent) {
         pushToast('Preventive maintenance schedules refreshed.', 'info');
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to load preventive maintenance schedules.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to load preventive maintenance schedules.');
       setError(msg);
       if (!silent) pushToast(msg, 'error');
     } finally {
@@ -203,8 +204,8 @@ export function PreventiveMaintenanceView({
       setShowCreateForm(false);
       await loadSchedules(true);
       onNotificationsChanged?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to create inspection schedule.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to create inspection schedule.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -228,8 +229,8 @@ export function PreventiveMaintenanceView({
       setCompletionNotes('');
       await loadSchedules(true);
       onNotificationsChanged?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to record inspection completion.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to record inspection completion.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -249,8 +250,8 @@ export function PreventiveMaintenanceView({
       pushToast('Inspection schedule updated.', 'success');
       setEditingScheduleId(null);
       await loadSchedules(true);
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update schedule.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update schedule.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -267,8 +268,8 @@ export function PreventiveMaintenanceView({
       pushToast('Preventive schedule removed.', 'info');
       setPendingDelete(null);
       await loadSchedules(true);
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to delete schedule.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to delete schedule.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -289,8 +290,8 @@ export function PreventiveMaintenanceView({
       );
       await loadSchedules(true);
       onNotificationsChanged?.();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to send reminders.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to send reminders.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {

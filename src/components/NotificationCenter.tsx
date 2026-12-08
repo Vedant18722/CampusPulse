@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Check,
@@ -16,6 +16,7 @@ import {
   type UserRole,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import { formatDateTime, InlineAlert } from './UiPrimitives';
 
@@ -78,10 +79,18 @@ export function NotificationCenter({
     preferences || DEFAULT_NOTIFICATION_PREFERENCES
   );
   const [error, setError] = useState<string | null>(null);
+  const lastHydratedAtRef = useRef<number>(Date.now());
 
   useEffect(() => {
     setLocalPrefs(preferences || DEFAULT_NOTIFICATION_PREFERENCES);
   }, [preferences]);
+
+  useEffect(() => {
+    lastHydratedAtRef.current = Date.now();
+    if (!unreadOnly && categoryFilter === 'ALL') {
+      setFilteredItems(notifications);
+    }
+  }, [notifications, unreadOnly, categoryFilter]);
 
   useEffect(() => {
     if (!open) return;
@@ -94,18 +103,31 @@ export function NotificationCenter({
 
   useEffect(() => {
     if (!open) return;
+    const isDefaultFilter = !unreadOnly && categoryFilter === 'ALL';
+    // Skip redundant fetch if workspace just hydrated default notifications within 15s
+    if (isDefaultFilter && Date.now() - lastHydratedAtRef.current < 15_000) {
+      setFilteredItems(notifications);
+      setLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
     let active = true;
     setLoading(true);
     setError(null);
     api
-      .getNotifications({
-        unreadOnly,
-        category: categoryFilter,
-      })
+      .getNotifications(
+        {
+          unreadOnly,
+          category: categoryFilter,
+        },
+        controller.signal
+      )
       .then((res) => {
         if (!active) return;
         setFilteredItems(res.notifications);
-        if (!unreadOnly && categoryFilter === 'ALL') {
+        if (isDefaultFilter) {
+          lastHydratedAtRef.current = Date.now();
           onUpdated({
             notifications: res.notifications,
             unreadCount: res.unreadCount,
@@ -113,14 +135,17 @@ export function NotificationCenter({
           });
         }
       })
-      .catch((err: any) => {
-        if (active) setError(err?.message || 'Unable to load notifications.');
+      .catch((err: unknown) => {
+        if (active && !controller.signal.aborted) {
+          setError(getErrorMessage(err, 'Unable to load notifications.'));
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
       });
     return () => {
       active = false;
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, unreadOnly, categoryFilter]);
@@ -152,8 +177,8 @@ export function NotificationCenter({
     try {
       await api.markNotificationRead(notificationId);
       await refreshAll();
-    } catch (err: any) {
-      pushToast(err?.message || 'Unable to mark notification as read.', 'error');
+    } catch (err: unknown) {
+      pushToast(getErrorMessage(err, 'Unable to mark notification as read.'), 'error');
     } finally {
       setMarkingId((prev) => (prev === notificationId ? null : prev));
     }
@@ -166,8 +191,8 @@ export function NotificationCenter({
       await api.markAllNotificationsRead();
       await refreshAll();
       pushToast('All notifications marked as read.', 'info');
-    } catch (err: any) {
-      pushToast(err?.message || 'Unable to update notifications.', 'error');
+    } catch (err: unknown) {
+      pushToast(getErrorMessage(err, 'Unable to update notifications.'), 'error');
     } finally {
       setMarkingAll(false);
     }
@@ -185,8 +210,8 @@ export function NotificationCenter({
         preferences: res.preferences,
       });
       pushToast('Notification preferences saved.', 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save notification preferences.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to save notification preferences.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {

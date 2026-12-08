@@ -20,6 +20,7 @@ import {
   type UserRole,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import { formatCategory, InlineAlert, PriorityText, StatusText } from './UiPrimitives';
 
@@ -121,8 +122,8 @@ export function ReportIssueForm({
       } else {
         pushToast(`Found ${res.matches.length} potentially similar open issue(s).`, 'info');
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to check for similar issues right now.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to check for similar issues right now.');
       setDupCheckMessage(msg);
       pushToast(msg, 'error');
     } finally {
@@ -191,8 +192,8 @@ export function ReportIssueForm({
       setCreatedIssue(res.issue);
       pushToast(`Issue ${res.issue.issueId} submitted successfully.`, 'success');
       onSubmitted(res.issue);
-    } catch (err: any) {
-      setError(err?.message || 'Failed to submit issue report.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Failed to submit issue report.'));
     } finally {
       setSubmitting(false);
     }
@@ -570,6 +571,7 @@ export function ReportIssueForm({
                   <img
                     src={imagePreviewUrl}
                     alt="Selected attachment preview"
+                    decoding="async"
                     className="w-full max-h-44 object-cover rounded-xl border border-[#DDE5E0] dark:border-[#26352E]"
                   />
                 </div>

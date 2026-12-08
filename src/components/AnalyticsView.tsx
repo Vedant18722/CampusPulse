@@ -25,6 +25,7 @@ import {
   type ReportFilterParams,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import {
   EmptyState,
@@ -37,6 +38,7 @@ import {
 } from './UiPrimitives';
 
 interface AnalyticsViewProps {
+  initialAnalytics?: AnalyticsSummary | null;
   buildings?: Building[];
   departments?: Department[];
   onOpenIssue?: (issueId: string) => void;
@@ -54,6 +56,7 @@ const INPUT_CLASS =
   'w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#CBD6D0] dark:border-[#2C3E35] bg-white dark:bg-[#101815] text-[#17231D] dark:text-[#F0F5F2] focus:outline-none focus:ring-2 focus:ring-[#087B50]/30 focus:border-[#087B50]';
 
 export function AnalyticsView({
+  initialAnalytics = null,
   buildings = [],
   departments = [],
   onOpenIssue,
@@ -61,9 +64,9 @@ export function AnalyticsView({
 }: AnalyticsViewProps) {
   const { pushToast } = useToast();
   const [section, setSection] = useState<'health' | 'quality' | 'reports'>('health');
-  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(initialAnalytics);
   const [insights, setInsights] = useState<AdminInsightResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialAnalytics);
   const [loadingInsights, setLoadingInsights] = useState(false);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
@@ -96,8 +99,8 @@ export function AnalyticsView({
       if (!silent) {
         pushToast('Infrastructure health metrics refreshed from database.', 'info');
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to load analytics.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to load analytics.');
       setError(msg);
       if (!silent) pushToast(msg, 'error');
     } finally {
@@ -106,6 +109,14 @@ export function AnalyticsView({
   }
 
   useEffect(() => {
+    if (initialAnalytics) {
+      setAnalytics(initialAnalytics);
+      setLoading(false);
+    }
+  }, [initialAnalytics]);
+
+  useEffect(() => {
+    if (initialAnalytics) return;
     loadAnalytics(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -160,8 +171,8 @@ export function AnalyticsView({
           : 'AI insights returned deterministic fallback notice.',
         res.insights.status === 'COMPLETED' ? 'success' : 'info'
       );
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to generate AI operational insights.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to generate AI operational insights.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -174,8 +185,8 @@ export function AnalyticsView({
     try {
       await api.downloadCsvExport(filters);
       pushToast('Filtered CSV operations report downloaded.', 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'CSV export failed.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'CSV export failed.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -188,8 +199,8 @@ export function AnalyticsView({
     try {
       await api.downloadPdfExport(filters);
       pushToast('PDF operations report generated and downloaded.', 'success');
-    } catch (err: any) {
-      const msg = err?.message || 'PDF export failed.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'PDF export failed.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {

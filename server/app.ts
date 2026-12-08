@@ -2,8 +2,25 @@ import express, { type NextFunction, type Request, type Response } from 'express
 import fs from 'node:fs';
 import multer from 'multer';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { z } from 'zod';
 import type { AppDatabase } from './db.ts';
+import type {
+  AiAnalysisRow,
+  AnalyticsIssueRow,
+  BuildingRow,
+  CollegeRow,
+  CountRow,
+  DepartmentRow,
+  DuplicateCandidateRow,
+  DuplicateLinkJoinedRow,
+  IssueHistoryJoinedRow,
+  IssueJoinedRow,
+  NotificationPrefsRow,
+  RawIssueRow,
+  UserJoinedRow,
+} from './dbTypes.ts';
+import { TenantCache } from './services/tenantCache.ts';
 import {
   createDefaultCollegeDetails,
   DEFAULT_ESCALATION_SETTINGS,
@@ -11,9 +28,12 @@ import {
   DEFAULT_PRIORITY_CONFIG,
   ISSUE_CATEGORIES,
   type AiAnalysisRecord,
+  type AnalyticsSummary,
+  type Building,
   type College,
   type CollegeDetails,
   type CollegeJoinRequest,
+  type Department,
   type InstitutionOnboardingRequest,
   type IssueCategory,
   type IssueHistoryRecord,
@@ -241,7 +261,7 @@ function parseCollegeDetails(raw: string | null | undefined): CollegeDetails {
             : null,
       };
     });
-    const esc = parsed.escalationSettings || ({} as any);
+    const esc: Partial<CollegeDetails['escalationSettings']> = parsed.escalationSettings || {};
     return {
       tagline: typeof parsed.tagline === 'string' ? parsed.tagline.slice(0, 180) : '',
       website: typeof parsed.website === 'string' ? parsed.website.slice(0, 200) : '',
@@ -274,7 +294,7 @@ function parseCollegeDetails(raw: string | null | undefined): CollegeDetails {
   }
 }
 
-function mapUserRow(row: any): AuthenticatedUser {
+function mapUserRow(row: UserJoinedRow): AuthenticatedUser {
   return {
     userId: row.user_id,
     collegeId: row.college_id ?? null,
@@ -283,7 +303,7 @@ function mapUserRow(row: any): AuthenticatedUser {
     isDemoCollege: Boolean(row.college_is_demo),
     name: row.name,
     email: row.email,
-    role: row.role as UserRole,
+    role: row.role,
     departmentId: row.department_id ?? null,
     departmentName: row.department_name ?? null,
     status: row.status,
@@ -292,7 +312,7 @@ function mapUserRow(row: any): AuthenticatedUser {
   };
 }
 
-function mapCollegeRow(row: any): College {
+function mapCollegeRow(row: CollegeRow): College {
   return {
     collegeId: row.college_id,
     name: row.name,
@@ -306,9 +326,15 @@ function mapCollegeRow(row: any): College {
   };
 }
 
-function mapIssueRow(row: any, nowMs: number = Date.now()): IssueRecord {
-  const closedSet = new Set(['RESOLVED', 'CONFIRMED_CLOSED', 'REJECTED', 'CANCELLED']);
-  const isOverdue = !closedSet.has(row.status) && new Date(row.sla_due_at).getTime() < nowMs;
+const CLOSED_ISSUE_STATUSES = new Set<IssueStatus>([
+  'RESOLVED',
+  'CONFIRMED_CLOSED',
+  'REJECTED',
+  'CANCELLED',
+]);
+
+function mapIssueRow(row: IssueJoinedRow, nowMs: number = Date.now()): IssueRecord {
+  const isOverdue = !CLOSED_ISSUE_STATUSES.has(row.status) && new Date(row.sla_due_at).getTime() < nowMs;
   return {
     issueId: row.issue_id,
     collegeId: row.college_id,
@@ -358,6 +384,82 @@ export function createApp(options: CreateAppOptions) {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
 
+  // Lightweight gzip compression for JSON & text payloads >= 1 KiB (skips /api/auth and binary streams)
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/auth')) {
+      return next();
+    }
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    if (!acceptEncoding.includes('gzip')) {
+      return next();
+    }
+    res.vary('Accept-Encoding');
+    const origSend = res.send.bind(res);
+    res.send = ((body?: unknown) => {
+      if (
+        res.headersSent ||
+        res.getHeader('Content-Encoding') ||
+        body === undefined ||
+        body === null
+      ) {
+        return origSend(body as never);
+      }
+      const contentType = String(res.getHeader('Content-Type') || '');
+      const isCompressible =
+        contentType.includes('application/json') ||
+        contentType.includes('text/') ||
+        contentType.includes('javascript') ||
+        contentType.includes('svg+xml');
+      if (!isCompressible) {
+        return origSend(body as never);
+      }
+      const rawBuffer = Buffer.isBuffer(body)
+        ? body
+        : typeof body === 'string'
+          ? Buffer.from(body, 'utf8')
+          : null;
+      if (!rawBuffer || rawBuffer.length < 1024) {
+        return origSend(body as never);
+      }
+      const compressed = zlib.gzipSync(rawBuffer, { level: 6 });
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', String(compressed.length));
+      res.end(compressed);
+      return res;
+    }) as Response['send'];
+    return next();
+  });
+
+  // Strictly collegeId-scoped bounded read cache with automatic invalidation on successful writes
+  const tenantCache = new TenantCache({ maxEntries: 300, defaultTtlMs: 45_000 });
+  let lastSessionPruneAt = 0;
+
+  // Prevent browser/proxy caching on authentication endpoints & auto-invalidate college cache after mutations
+  app.use('/api/auth', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    next();
+  });
+  app.use('/api', (req, res, next) => {
+    if (
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.method !== 'OPTIONS' &&
+      !req.path.startsWith('/assistant/') &&
+      req.path !== '/issues/check-duplicates'
+    ) {
+      res.on('finish', () => {
+        if (res.statusCode < 400) {
+          if (req.user?.collegeId) {
+            tenantCache.invalidateCollege(req.user.collegeId);
+          } else if (req.path.startsWith('/super-admin/colleges')) {
+            tenantCache.clear();
+          }
+        }
+      });
+    }
+    next();
+  });
+
   const noopMiddleware = (_req: Request, _res: Response, next: NextFunction) => next();
 
   const authRateLimit = disableRateLimit
@@ -376,14 +478,19 @@ export function createApp(options: CreateAppOptions) {
         message: 'AI endpoint rate limit reached. Please wait a moment.',
       });
 
-  // Helper: issue a server-side session token
+  // Helper: issue a server-side session token (with throttled expired-session pruning)
   function createSessionForUser(userId: string): string {
     const rawToken = generateSessionToken();
     const tokenHash = hashSessionToken(rawToken);
     const now = new Date();
+    const nowIso = now.toISOString();
+    if (now.getTime() - lastSessionPruneAt > 5 * 60_000) {
+      lastSessionPruneAt = now.getTime();
+      db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowIso);
+    }
     const expiresAt = new Date(now.getTime() + SESSION_TTL_HOURS * 3600 * 1000).toISOString();
     db.prepare('INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
-      .run(tokenHash, userId, expiresAt, now.toISOString());
+      .run(tokenHash, userId, expiresAt, nowIso);
     return rawToken;
   }
 
@@ -397,7 +504,7 @@ export function createApp(options: CreateAppOptions) {
         LEFT JOIN departments d ON d.department_id = u.department_id
         WHERE u.user_id = ?
       `)
-      .get(userId) as any;
+      .get(userId) as UserJoinedRow | undefined;
     if (!row) return null;
     if (row.status !== 'ACTIVE') return null;
     if (row.college_id && row.college_status !== 'ACTIVE') return null;
@@ -407,7 +514,7 @@ export function createApp(options: CreateAppOptions) {
   function getUserNotificationPreferences(userId: string): NotificationPreferences {
     const row = db
       .prepare('SELECT * FROM notification_preferences WHERE user_id = ?')
-      .get(userId) as any;
+      .get(userId) as NotificationPrefsRow | undefined;
     if (!row) return { ...DEFAULT_NOTIFICATION_PREFERENCES };
     return {
       statusUpdates: Boolean(row.status_updates),
@@ -497,7 +604,7 @@ export function createApp(options: CreateAppOptions) {
     `).run(generateId('AUD'), actorId, targetCollegeId, action, details, new Date().toISOString());
   }
 
-  // Auth Middleware — strictly resolves identity from server session (Bearer or HttpOnly cookie)
+  // Auth Middleware — strictly resolves identity from server session in a single JOIN query
   function requireAuth(req: Request, res: Response, next: NextFunction) {
     const authHeader = req.headers.authorization || '';
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
@@ -515,27 +622,34 @@ export function createApp(options: CreateAppOptions) {
     }
 
     const tokenHash = hashSessionToken(rawToken);
-    const session = db
-      .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
-      .get(tokenHash) as { user_id: string; expires_at: string } | undefined;
+    const row = db
+      .prepare(`
+        SELECT s.expires_at AS session_expires_at,
+               u.*, c.name AS college_name, c.institution_code, c.is_demo AS college_is_demo,
+               c.status AS college_status, d.name AS department_name
+        FROM sessions s
+        JOIN users u ON u.user_id = s.user_id
+        LEFT JOIN colleges c ON c.college_id = u.college_id
+        LEFT JOIN departments d ON d.department_id = u.department_id
+        WHERE s.token_hash = ?
+      `)
+      .get(tokenHash) as (UserJoinedRow & { session_expires_at: string }) | undefined;
 
-    if (!session) {
+    if (!row) {
       if (usingCookieAuth) clearSessionCookie(req, res);
       return res.status(401).json({ error: 'Invalid or expired session.' });
     }
-    if (new Date(session.expires_at).getTime() < Date.now()) {
+    if (new Date(row.session_expires_at).getTime() < Date.now()) {
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
       if (usingCookieAuth) clearSessionCookie(req, res);
       return res.status(401).json({ error: 'Session expired. Please sign in again.' });
     }
-
-    const user = loadUserById(session.user_id);
-    if (!user) {
+    if (row.status !== 'ACTIVE' || (row.college_id && row.college_status !== 'ACTIVE')) {
       if (usingCookieAuth) clearSessionCookie(req, res);
       return res.status(403).json({ error: 'Account or institution is currently inactive.' });
     }
 
-    req.user = user;
+    req.user = mapUserRow(row);
     req.sessionTokenHash = tokenHash;
     return next();
   }
@@ -631,11 +745,17 @@ export function createApp(options: CreateAppOptions) {
 
   // ==================== PUBLIC COLLEGE DIRECTORY, CODE VALIDATION & ONBOARDING ====================
 
-  function buildPublicCollegeSummary(collegeRow: any): PublicCollegeSummary {
-    const departments = db
-      .prepare('SELECT department_id, name FROM departments WHERE college_id = ? ORDER BY name ASC')
-      .all(collegeRow.college_id)
-      .map((d: any) => ({ departmentId: d.department_id, name: d.name }));
+  function buildPublicCollegeSummary(
+    collegeRow: CollegeRow,
+    preloadedDepartments?: { departmentId: string; name: string }[]
+  ): PublicCollegeSummary {
+    const departments =
+      preloadedDepartments ??
+      (
+        db
+          .prepare('SELECT department_id, name FROM departments WHERE college_id = ? ORDER BY name ASC')
+          .all(collegeRow.college_id) as Array<{ department_id: string; name: string }>
+      ).map((d) => ({ departmentId: d.department_id, name: d.name }));
     return {
       collegeId: collegeRow.college_id,
       name: collegeRow.name,
@@ -650,7 +770,7 @@ export function createApp(options: CreateAppOptions) {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const includeDemo = req.query.includeDemo === 'true';
 
-    let rows: any[];
+    let rows: CollegeRow[];
     if (q) {
       const pattern = `%${q}%`;
       rows = db
@@ -661,7 +781,7 @@ export function createApp(options: CreateAppOptions) {
           ORDER BY status ASC, name ASC
           LIMIT 50
         `)
-        .all(pattern, pattern) as any[];
+        .all(pattern, pattern) as CollegeRow[];
     } else {
       rows = db
         .prepare(`
@@ -670,12 +790,36 @@ export function createApp(options: CreateAppOptions) {
           ORDER BY status ASC, name ASC
           LIMIT 50
         `)
-        .all() as any[];
+        .all() as CollegeRow[];
     }
 
-    const demoCount = (db.prepare('SELECT COUNT(*) AS cnt FROM colleges WHERE is_demo = 1').get() as any)?.cnt || 0;
+    // Batch-fetch departments for all returned colleges in 1 query (eliminates N+1 query pattern)
+    const deptByCollege = new Map<string, { departmentId: string; name: string }[]>();
+    if (rows.length > 0) {
+      const placeholders = rows.map(() => '?').join(', ');
+      const deptRows = db
+        .prepare(
+          `SELECT college_id, department_id, name FROM departments WHERE college_id IN (${placeholders}) ORDER BY name ASC`
+        )
+        .all(...rows.map((r) => r.college_id)) as Array<{
+        college_id: string;
+        department_id: string;
+        name: string;
+      }>;
+      for (const d of deptRows) {
+        const list = deptByCollege.get(d.college_id) ?? [];
+        list.push({ departmentId: d.department_id, name: d.name });
+        deptByCollege.set(d.college_id, list);
+      }
+    }
+
+    const demoCount =
+      (db.prepare('SELECT COUNT(*) AS cnt FROM colleges WHERE is_demo = 1').get() as CountRow | undefined)
+        ?.cnt || 0;
     return res.json({
-      colleges: rows.map(buildPublicCollegeSummary),
+      colleges: rows.map((row) =>
+        buildPublicCollegeSummary(row, deptByCollege.get(row.college_id) ?? [])
+      ),
       hasDemoColleges: Number(demoCount) > 0,
     });
   });
@@ -1339,9 +1483,43 @@ export function createApp(options: CreateAppOptions) {
       demoOnly
         ? db.prepare('SELECT * FROM colleges WHERE is_demo = 1 ORDER BY created_at DESC').all()
         : db.prepare('SELECT * FROM colleges ORDER BY is_demo ASC, created_at DESC').all()
-    ) as any[];
+    ) as CollegeRow[];
 
     const nowIso = new Date().toISOString();
+
+    // O(1) batched SQL aggregates (replaces 3N+1 per-college query loop)
+    const userAggRows = db
+      .prepare(`
+        SELECT college_id,
+               COUNT(*) AS user_cnt,
+               SUM(CASE WHEN role = 'COLLEGE_ADMIN' THEN 1 ELSE 0 END) AS admin_cnt
+        FROM users
+        WHERE college_id IS NOT NULL
+        GROUP BY college_id
+      `)
+      .all() as Array<{ college_id: string; user_cnt: number; admin_cnt: number }>;
+    const userAggByCollege = new Map(userAggRows.map((r) => [r.college_id, r]));
+
+    const issueAggRows = db
+      .prepare(`
+        SELECT
+          college_id,
+          COUNT(*) AS total,
+          SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') THEN 1 ELSE 0 END) AS open_cnt,
+          SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') AND priority = 'CRITICAL' THEN 1 ELSE 0 END) AS crit_open,
+          SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') AND sla_due_at < ? THEN 1 ELSE 0 END) AS overdue_cnt
+        FROM issues
+        GROUP BY college_id
+      `)
+      .all(nowIso) as Array<{
+      college_id: string;
+      total: number;
+      open_cnt: number;
+      crit_open: number;
+      overdue_cnt: number;
+    }>;
+    const issueAggByCollege = new Map(issueAggRows.map((r) => [r.college_id, r]));
+
     let totalUsers = 0;
     let totalIssues = 0;
     let openIssues = 0;
@@ -1349,32 +1527,16 @@ export function createApp(options: CreateAppOptions) {
     let overdueIssues = 0;
 
     const colleges = collegeRows.map((c) => {
-      const userCount = (
-        db.prepare('SELECT COUNT(*) AS cnt FROM users WHERE college_id = ?').get(c.college_id) as any
-      ).cnt;
-      const adminCount = (
-        db
-          .prepare(`SELECT COUNT(*) AS cnt FROM users WHERE college_id = ? AND role = 'COLLEGE_ADMIN'`)
-          .get(c.college_id) as any
-      ).cnt;
-      const issueStats = db
-        .prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') THEN 1 ELSE 0 END) AS open_cnt,
-            SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') AND priority = 'CRITICAL' THEN 1 ELSE 0 END) AS crit_open,
-            SUM(CASE WHEN status NOT IN ('RESOLVED','CONFIRMED_CLOSED','REJECTED','CANCELLED') AND sla_due_at < ? THEN 1 ELSE 0 END) AS overdue_cnt
-          FROM issues
-          WHERE college_id = ?
-        `)
-        .get(nowIso, c.college_id) as any;
-
+      const userStats = userAggByCollege.get(c.college_id);
+      const issueStats = issueAggByCollege.get(c.college_id);
+      const userCount = Number(userStats?.user_cnt || 0);
+      const adminCount = Number(userStats?.admin_cnt || 0);
       const t = Number(issueStats?.total || 0);
       const o = Number(issueStats?.open_cnt || 0);
       const cr = Number(issueStats?.crit_open || 0);
       const ov = Number(issueStats?.overdue_cnt || 0);
 
-      totalUsers += Number(userCount);
+      totalUsers += userCount;
       totalIssues += t;
       openIssues += o;
       criticalOpenIssues += cr;
@@ -1386,8 +1548,8 @@ export function createApp(options: CreateAppOptions) {
         institutionCode: c.institution_code,
         status: c.status,
         isDemo: Boolean(c.is_demo),
-        userCount: Number(userCount),
-        adminCount: Number(adminCount),
+        userCount,
+        adminCount,
         totalIssues: t,
         openIssues: o,
         overdueIssues: ov,
@@ -1466,7 +1628,9 @@ export function createApp(options: CreateAppOptions) {
       `Registered ${isDemo ? 'demo ' : ''}college "${parsed.data.name}" (${code})`
     );
 
-    const row = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+    const row = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow;
     return res.status(201).json({ college: mapCollegeRow(row) });
   });
 
@@ -1495,7 +1659,9 @@ export function createApp(options: CreateAppOptions) {
       `Changed ${target.name} status from ${target.status} to ${parsed.data.status}`
     );
 
-    const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(target.college_id);
+    const updated = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(target.college_id) as CollegeRow;
     return res.json({ college: mapCollegeRow(updated) });
   });
 
@@ -1509,7 +1675,7 @@ export function createApp(options: CreateAppOptions) {
         WHERE u.role = 'COLLEGE_ADMIN' ${demoFilter}
         ORDER BY u.created_at DESC
       `)
-      .all();
+      .all() as UserJoinedRow[];
     return res.json({ admins: rows.map(mapUserRow) });
   });
 
@@ -1791,7 +1957,7 @@ export function createApp(options: CreateAppOptions) {
         createdAt: onboarding.created_at,
         reviewedAt: now,
       } satisfies InstitutionOnboardingRequest,
-      college: mapCollegeRow(collegeRow),
+      college: mapCollegeRow(collegeRow as CollegeRow),
       admin: loadUserById(adminUserId),
     });
   });
@@ -1803,31 +1969,51 @@ export function createApp(options: CreateAppOptions) {
       return res.status(400).json({ error: 'Platform super admin accounts are not bound to a single college.' });
     }
     const collegeId = req.user!.collegeId;
-    const college = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
-    const buildings = db
-      .prepare('SELECT * FROM buildings WHERE college_id = ? ORDER BY name ASC')
-      .all(collegeId)
-      .map((b: any) => ({
-        buildingId: b.building_id,
-        collegeId: b.college_id,
-        name: b.name,
-        locationDetails: b.location_details,
-      }));
-    const departments = db
-      .prepare('SELECT * FROM departments WHERE college_id = ? ORDER BY name ASC')
-      .all(collegeId)
-      .map((d: any) => ({
-        departmentId: d.department_id,
-        collegeId: d.college_id,
-        name: d.name,
-        description: d.description,
-      }));
+    const cached = tenantCache.get<{
+      college: College;
+      buildings: Building[];
+      departments: Department[];
+    }>(collegeId, 'metadata');
+    if (cached) {
+      return res.json(cached);
+    }
 
-    return res.json({
-      college: mapCollegeRow(college),
+    const collegeRow = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow | undefined;
+    if (!collegeRow) {
+      return res.status(404).json({ error: 'College record not found.' });
+    }
+
+    const buildings: Building[] = (
+      db
+        .prepare('SELECT * FROM buildings WHERE college_id = ? ORDER BY name ASC')
+        .all(collegeId) as BuildingRow[]
+    ).map((b) => ({
+      buildingId: b.building_id,
+      collegeId: b.college_id,
+      name: b.name,
+      locationDetails: b.location_details,
+    }));
+
+    const departments: Department[] = (
+      db
+        .prepare('SELECT * FROM departments WHERE college_id = ? ORDER BY name ASC')
+        .all(collegeId) as DepartmentRow[]
+    ).map((d) => ({
+      departmentId: d.department_id,
+      collegeId: d.college_id,
+      name: d.name,
+      description: d.description,
+    }));
+
+    const payload = {
+      college: mapCollegeRow(collegeRow),
       buildings,
       departments,
-    });
+    };
+    tenantCache.set(collegeId, 'metadata', payload, 60_000);
+    return res.json(payload);
   });
 
   // College Admin: manage buildings, departments, users, priority config
@@ -2031,7 +2217,9 @@ export function createApp(options: CreateAppOptions) {
     db.prepare('UPDATE colleges SET name = ?, details_json = ? WHERE college_id = ?')
       .run(parsed.data.name, JSON.stringify(nextDetails), collegeId);
 
-    const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+    const updated = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow;
     return res.json({ college: mapCollegeRow(updated) });
   });
 
@@ -2068,7 +2256,9 @@ export function createApp(options: CreateAppOptions) {
         }
       }
 
-      const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+      const updated = db
+        .prepare('SELECT * FROM colleges WHERE college_id = ?')
+        .get(collegeId) as CollegeRow;
       return res.json({ college: mapCollegeRow(updated) });
     }
   );
@@ -2091,7 +2281,9 @@ export function createApp(options: CreateAppOptions) {
       }
     }
 
-    const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+    const updated = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow;
     return res.json({ college: mapCollegeRow(updated) });
   });
 
@@ -2152,7 +2344,9 @@ export function createApp(options: CreateAppOptions) {
     db.prepare('UPDATE colleges SET details_json = ? WHERE college_id = ?')
       .run(JSON.stringify(nextDetails), collegeId);
 
-    const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+    const updated = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow;
     return res.json({ college: mapCollegeRow(updated) });
   });
 
@@ -2179,7 +2373,9 @@ export function createApp(options: CreateAppOptions) {
     db.prepare('UPDATE colleges SET details_json = ? WHERE college_id = ?')
       .run(JSON.stringify(nextDetails), collegeId);
 
-    const updated = db.prepare('SELECT * FROM colleges WHERE college_id = ?').get(collegeId);
+    const updated = db
+      .prepare('SELECT * FROM colleges WHERE college_id = ?')
+      .get(collegeId) as CollegeRow;
     return res.json({ college: mapCollegeRow(updated) });
   });
 
@@ -2194,7 +2390,7 @@ export function createApp(options: CreateAppOptions) {
         WHERE u.college_id = ?
         ORDER BY u.role, u.name
       `)
-      .all(collegeId);
+      .all(collegeId) as UserJoinedRow[];
     return res.json({ users: rows.map(mapUserRow) });
   });
 
@@ -2457,7 +2653,7 @@ export function createApp(options: CreateAppOptions) {
 
   // ==================== ISSUES WORKFLOW ====================
 
-  function queryIssueBase(whereSql: string, params: unknown[]) {
+  function queryIssueBase(whereSql: string, params: unknown[]): IssueJoinedRow[] {
     return db
       .prepare(`
         SELECT i.*,
@@ -2474,17 +2670,23 @@ export function createApp(options: CreateAppOptions) {
         LEFT JOIN users tech ON tech.user_id = i.assigned_to
         ${whereSql}
       `)
-      .all(...params) as any[];
+      .all(...params) as IssueJoinedRow[];
   }
 
-  function loadFullIssueDetails(issueId: string, collegeId: string): IssueRecord | null {
-    const rows = queryIssueBase('WHERE i.issue_id = ? AND i.college_id = ?', [issueId, collegeId]);
-    if (rows.length === 0) return null;
-    const issue = mapIssueRow(rows[0]);
+  function loadFullIssueDetails(
+    issueId: string,
+    collegeId: string,
+    preloadedRow?: IssueJoinedRow
+  ): IssueRecord | null {
+    const baseRow =
+      preloadedRow ??
+      queryIssueBase('WHERE i.issue_id = ? AND i.college_id = ?', [issueId, collegeId])[0];
+    if (!baseRow) return null;
+    const issue = mapIssueRow(baseRow);
 
     const aiRow = db
       .prepare('SELECT * FROM ai_analysis WHERE issue_id = ? AND college_id = ? ORDER BY created_at DESC LIMIT 1')
-      .get(issueId, collegeId) as any;
+      .get(issueId, collegeId) as AiAnalysisRow | undefined;
 
     issue.aiAnalysis = aiRow
       ? ({
@@ -2513,7 +2715,7 @@ export function createApp(options: CreateAppOptions) {
         WHERE h.issue_id = ? AND h.college_id = ?
         ORDER BY h.timestamp ASC
       `)
-      .all(issueId, collegeId) as any[];
+      .all(issueId, collegeId) as IssueHistoryJoinedRow[];
 
     issue.history = historyRows.map(
       (h): IssueHistoryRecord => ({
@@ -2544,7 +2746,7 @@ export function createApp(options: CreateAppOptions) {
         WHERE dl.college_id = ? AND (dl.original_issue_id = ? OR dl.related_issue_id = ?)
         ORDER BY dl.created_at DESC
       `)
-      .all(issueId, issueId, collegeId, issueId, issueId) as any[];
+      .all(issueId, issueId, collegeId, issueId, issueId) as DuplicateLinkJoinedRow[];
 
     issue.duplicateLinks = dupRows.map((d) => ({
       linkId: d.link_id,
@@ -2558,28 +2760,33 @@ export function createApp(options: CreateAppOptions) {
       createdAt: d.created_at,
     }));
 
-    // Compute live potential duplicates within same college
-    const collegeIssues = db
-      .prepare(`
-        SELECT i.issue_id, i.college_id, i.building_id, b.name AS building_name,
-               i.location_details, i.category, i.title, i.description, i.status, i.created_at
-        FROM issues i
-        JOIN buildings b ON b.building_id = i.building_id
-        WHERE i.college_id = ?
-      `)
-      .all(collegeId)
-      .map((r: any) => ({
-        issueId: r.issue_id,
-        collegeId: r.college_id,
-        buildingId: r.building_id,
-        buildingName: r.building_name,
-        locationDetails: r.location_details,
-        category: r.category,
-        title: r.title,
-        description: r.description,
-        status: r.status,
-        createdAt: r.created_at,
-      }));
+    // Compute live potential duplicates within same college (bounded to recent active issues)
+    const collegeIssues = (
+      db
+        .prepare(`
+          SELECT i.issue_id, i.college_id, i.building_id, b.name AS building_name,
+                 i.location_details, i.category, i.title, i.description, i.status, i.created_at
+          FROM issues i
+          JOIN buildings b ON b.building_id = i.building_id
+          WHERE i.college_id = ?
+            AND i.issue_id != ?
+            AND i.status NOT IN ('CONFIRMED_CLOSED', 'REJECTED', 'CANCELLED')
+          ORDER BY i.created_at DESC
+          LIMIT 250
+        `)
+        .all(collegeId, issueId) as DuplicateCandidateRow[]
+    ).map((r) => ({
+      issueId: r.issue_id,
+      collegeId: r.college_id,
+      buildingId: r.building_id,
+      buildingName: r.building_name,
+      locationDetails: r.location_details,
+      category: r.category,
+      title: r.title,
+      description: r.description,
+      status: r.status,
+      createdAt: r.created_at,
+    }));
 
     issue.potentialDuplicates = findPotentialDuplicates(
       {
@@ -2926,10 +3133,10 @@ export function createApp(options: CreateAppOptions) {
     }
   );
 
-  // Get single issue details with strict tenant + role check
+  // Get single issue details with strict tenant + role check (single base query)
   app.get('/api/issues/:issueId', requireAuth, (req, res) => {
     const user = req.user!;
-    const raw = db.prepare('SELECT * FROM issues WHERE issue_id = ?').get(req.params.issueId) as any;
+    const raw = queryIssueBase('WHERE i.issue_id = ?', [req.params.issueId])[0];
     if (!raw) {
       return res.status(404).json({ error: 'Issue not found.' });
     }
@@ -2949,7 +3156,7 @@ export function createApp(options: CreateAppOptions) {
       return res.status(403).json({ error: 'Access denied to this issue.' });
     }
 
-    const issue = loadFullIssueDetails(raw.issue_id, raw.college_id);
+    const issue = loadFullIssueDetails(raw.issue_id, raw.college_id, raw);
     return res.json({ issue });
   });
 
@@ -3644,7 +3851,12 @@ export function createApp(options: CreateAppOptions) {
 
   // ==================== ANALYTICS, INFRASTRUCTURE HEALTH & ADVANCED REPORTING ====================
 
-  function buildAnalyticsForCollege(collegeId: string) {
+  function buildAnalyticsForCollege(collegeId: string): AnalyticsSummary {
+    const cached = tenantCache.get<AnalyticsSummary>(collegeId, 'analytics');
+    if (cached) {
+      return cached;
+    }
+
     const reopenRows = db
       .prepare(`
         SELECT issue_id, COUNT(*) AS cnt
@@ -3655,67 +3867,72 @@ export function createApp(options: CreateAppOptions) {
       .all(collegeId) as { issue_id: string; cnt: number }[];
     const reopenMap = new Map(reopenRows.map((r) => [r.issue_id, r.cnt]));
 
-    const issueRows = db
-      .prepare(`
-        SELECT i.issue_id, i.college_id, i.title, i.category, i.building_id, b.name AS building_name,
-               b.location_details AS building_location, i.priority, i.status,
-               i.assigned_department_id, d.name AS assigned_department_name,
-               u.name AS assigned_to_name,
-               i.feedback_rating, i.feedback_comment,
-               i.sla_due_at, i.created_at, i.updated_at, i.resolved_at, i.closed_at
-        FROM issues i
-        JOIN buildings b ON b.building_id = i.building_id
-        LEFT JOIN departments d ON d.department_id = i.assigned_department_id
-        LEFT JOIN users u ON u.user_id = i.assigned_to
-        WHERE i.college_id = ?
-      `)
-      .all(collegeId)
-      .map((r: any) => ({
-        issueId: r.issue_id,
-        collegeId: r.college_id,
-        title: r.title,
-        category: r.category,
-        buildingId: r.building_id,
-        buildingName: r.building_name,
-        buildingLocation: r.building_location,
-        priority: r.priority,
-        status: r.status,
-        assignedDepartmentId: r.assigned_department_id,
-        assignedDepartmentName: r.assigned_department_name,
-        assignedToName: r.assigned_to_name ?? null,
-        feedbackRating: r.feedback_rating ?? null,
-        feedbackComment: r.feedback_comment ?? null,
-        reopenCount: reopenMap.get(r.issue_id) ?? (r.status === 'REOPENED' ? 1 : 0),
-        slaDueAt: r.sla_due_at,
-        createdAt: r.created_at,
-        updatedAt: r.updated_at,
-        resolvedAt: r.resolved_at,
-        closedAt: r.closed_at,
-      }));
+    const issueRows = (
+      db
+        .prepare(`
+          SELECT i.issue_id, i.college_id, i.title, i.category, i.building_id, b.name AS building_name,
+                 b.location_details AS building_location, i.priority, i.status,
+                 i.assigned_department_id, d.name AS assigned_department_name,
+                 u.name AS assigned_to_name,
+                 i.feedback_rating, i.feedback_comment,
+                 i.sla_due_at, i.created_at, i.updated_at, i.resolved_at, i.closed_at
+          FROM issues i
+          JOIN buildings b ON b.building_id = i.building_id
+          LEFT JOIN departments d ON d.department_id = i.assigned_department_id
+          LEFT JOIN users u ON u.user_id = i.assigned_to
+          WHERE i.college_id = ?
+        `)
+        .all(collegeId) as AnalyticsIssueRow[]
+    ).map((r) => ({
+      issueId: r.issue_id,
+      collegeId: r.college_id,
+      title: r.title,
+      category: r.category,
+      buildingId: r.building_id,
+      buildingName: r.building_name,
+      buildingLocation: r.building_location,
+      priority: r.priority,
+      status: r.status,
+      assignedDepartmentId: r.assigned_department_id,
+      assignedDepartmentName: r.assigned_department_name,
+      assignedToName: r.assigned_to_name ?? null,
+      feedbackRating: r.feedback_rating ?? null,
+      feedbackComment: r.feedback_comment ?? null,
+      reopenCount: reopenMap.get(r.issue_id) ?? (r.status === 'REOPENED' ? 1 : 0),
+      slaDueAt: r.sla_due_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      resolvedAt: r.resolved_at,
+      closedAt: r.closed_at,
+    }));
 
-    const buildings = db
-      .prepare('SELECT building_id, name, location_details FROM buildings WHERE college_id = ?')
-      .all(collegeId)
-      .map((b: any) => ({
-        buildingId: b.building_id,
-        name: b.name,
-        locationDetails: b.location_details,
-      }));
+    const buildings = (
+      db
+        .prepare('SELECT building_id, name, location_details FROM buildings WHERE college_id = ?')
+        .all(collegeId) as Array<{ building_id: string; name: string; location_details: string }>
+    ).map((b) => ({
+      buildingId: b.building_id,
+      name: b.name,
+      locationDetails: b.location_details,
+    }));
 
-    const departments = db
-      .prepare('SELECT department_id, name FROM departments WHERE college_id = ?')
-      .all(collegeId)
-      .map((d: any) => ({
-        departmentId: d.department_id,
-        name: d.name,
-      }));
+    const departments = (
+      db
+        .prepare('SELECT department_id, name FROM departments WHERE college_id = ?')
+        .all(collegeId) as Array<{ department_id: string; name: string }>
+    ).map((d) => ({
+      departmentId: d.department_id,
+      name: d.name,
+    }));
 
-    return calculateCollegeAnalytics({
+    const summary = calculateCollegeAnalytics({
       collegeId,
       issues: issueRows,
       buildings,
       departments,
     });
+    tenantCache.set(collegeId, 'analytics', summary, 30_000);
+    return summary;
   }
 
   function queryFilteredIssuesForReport(collegeId: string, rawQuery: any): {
@@ -4611,9 +4828,14 @@ export function createApp(options: CreateAppOptions) {
       `)
       .all(...params) as any[];
 
-    const unreadRow = db
-      .prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND read = 0')
-      .get(req.user!.userId) as { cnt: number };
+    const unreadCount =
+      !unreadOnly && !category && rows.length < 80
+        ? rows.reduce((acc, r) => acc + (r.read ? 0 : 1), 0)
+        : (
+            db
+              .prepare('SELECT COUNT(*) AS cnt FROM notifications WHERE user_id = ? AND read = 0')
+              .get(req.user!.userId) as { cnt: number }
+          ).cnt;
 
     return res.json({
       notifications: rows.map((r) => ({
@@ -4626,7 +4848,7 @@ export function createApp(options: CreateAppOptions) {
         read: Boolean(r.read),
         createdAt: r.created_at,
       })),
-      unreadCount: unreadRow.cnt,
+      unreadCount,
       preferences: getUserNotificationPreferences(req.user!.userId),
     });
   });
@@ -4707,7 +4929,7 @@ export function createApp(options: CreateAppOptions) {
     } else {
       const issue = db
         .prepare('SELECT * FROM issues WHERE image_filename = ? OR resolution_image_filename = ?')
-        .get(filename, filename) as any;
+        .get(filename, filename) as RawIssueRow | undefined;
 
       if (!issue) {
         return res.status(404).json({ error: 'Attachment not found.' });
@@ -4744,8 +4966,9 @@ export function createApp(options: CreateAppOptions) {
   });
 
   // Safe error handler
-  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-    console.error('[CampusPulse API Error]', err?.message || err);
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error('[CampusPulse API Error]', message);
     if (res.headersSent) return;
     res.status(500).json({ error: 'An unexpected server error occurred.' });
   });

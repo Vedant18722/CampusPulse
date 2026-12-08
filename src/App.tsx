@@ -1,4 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   ArrowUpDown,
   BarChart3,
@@ -39,6 +48,7 @@ import {
   type PublicUser,
 } from './shared/types';
 import { api, ApiError, type DemoPersona, setAuthToken } from './lib/api';
+import { getErrorMessage, isAbortError } from './lib/errors';
 import {
   type ActiveView,
   type AuthRoute,
@@ -51,18 +61,8 @@ import {
   resolveAuthorizedRoute,
 } from './lib/router';
 import { ThemeToggle } from './lib/theme';
-import { AnalyticsView } from './components/AnalyticsView';
-import { AuthGateway } from './components/AuthGateway';
-import { CampusAssistantPanel } from './components/CampusAssistantPanel';
 import { CampusPulseLogo } from './components/CampusPulseLogo';
-import { CollegeManagementView } from './components/CollegeManagementView';
-import { IssueDetailView } from './components/IssueDetailView';
-import { LandingPage } from './components/LandingPage';
-import { NotificationCenter } from './components/NotificationCenter';
-import { PreventiveMaintenanceView } from './components/PreventiveMaintenanceView';
-import { ProfileSettingsView } from './components/ProfileSettingsView';
-import { ReportIssueForm } from './components/ReportIssueForm';
-import { SuperAdminConsole } from './components/SuperAdminConsole';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { useToast } from './components/ToastProvider';
 import {
   AppLoadingScreen,
@@ -76,6 +76,43 @@ import {
   StatusText,
 } from './components/UiPrimitives';
 
+// Route- and panel-based code splitting: only download views when navigated to or opened
+const LandingPage = lazy(() =>
+  import('./components/LandingPage').then((m) => ({ default: m.LandingPage }))
+);
+const AuthGateway = lazy(() =>
+  import('./components/AuthGateway').then((m) => ({ default: m.AuthGateway }))
+);
+const AnalyticsView = lazy(() =>
+  import('./components/AnalyticsView').then((m) => ({ default: m.AnalyticsView }))
+);
+const CampusAssistantPanel = lazy(() =>
+  import('./components/CampusAssistantPanel').then((m) => ({ default: m.CampusAssistantPanel }))
+);
+const CollegeManagementView = lazy(() =>
+  import('./components/CollegeManagementView').then((m) => ({ default: m.CollegeManagementView }))
+);
+const IssueDetailView = lazy(() =>
+  import('./components/IssueDetailView').then((m) => ({ default: m.IssueDetailView }))
+);
+const NotificationCenter = lazy(() =>
+  import('./components/NotificationCenter').then((m) => ({ default: m.NotificationCenter }))
+);
+const PreventiveMaintenanceView = lazy(() =>
+  import('./components/PreventiveMaintenanceView').then((m) => ({
+    default: m.PreventiveMaintenanceView,
+  }))
+);
+const ProfileSettingsView = lazy(() =>
+  import('./components/ProfileSettingsView').then((m) => ({ default: m.ProfileSettingsView }))
+);
+const ReportIssueForm = lazy(() =>
+  import('./components/ReportIssueForm').then((m) => ({ default: m.ReportIssueForm }))
+);
+const SuperAdminConsole = lazy(() =>
+  import('./components/SuperAdminConsole').then((m) => ({ default: m.SuperAdminConsole }))
+);
+
 type SortOption = 'updated_desc' | 'priority_desc' | 'status_asc' | 'title_asc';
 
 const PRIORITY_WEIGHT: Record<IssuePriority, number> = {
@@ -86,6 +123,19 @@ const PRIORITY_WEIGHT: Record<IssuePriority, number> = {
 };
 
 const PAGE_SIZE = 10;
+
+const CLOSED_ISSUE_STATUSES = new Set<string>([
+  'RESOLVED',
+  'CONFIRMED_CLOSED',
+  'REJECTED',
+  'CANCELLED',
+]);
+const PENDING_ISSUE_STATUSES = new Set<string>([
+  'REPORTED',
+  'UNDER_REVIEW',
+  'ASSIGNED',
+  'REOPENED',
+]);
 
 const INPUT_CLASS =
   'px-3 py-1.5 text-xs rounded-lg border border-[#CBD6D0] dark:border-[#2C3E35] bg-white dark:bg-[#101815] text-[#17231D] dark:text-[#F0F5F2] placeholder:text-[#718078] dark:placeholder:text-[#8E9F96] focus:outline-none focus:ring-2 focus:ring-[#087B50]/30 focus:border-[#087B50] transition-colors';
@@ -126,6 +176,10 @@ function CollegeLogoThumb({ filename, name }: { filename: string; name: string }
     <img
       src={src}
       alt={`${name} logo`}
+      width={28}
+      height={28}
+      loading="lazy"
+      decoding="async"
       className="w-7 h-7 rounded-md object-contain bg-[#F7F9F8] dark:bg-[#101815] border border-[#DDE5E0] dark:border-[#26352E] p-0.5 shrink-0"
     />
   );
@@ -220,7 +274,11 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [mobileNavOpen]);
 
+  const workspaceAbortRef = useRef<AbortController | null>(null);
+
   const clearWorkspaceState = useCallback(() => {
+    workspaceAbortRef.current?.abort();
+    workspaceAbortRef.current = null;
     setCollege(null);
     setBuildings([]);
     setDepartments([]);
@@ -237,15 +295,21 @@ export default function App() {
 
   const loadWorkspaceData = useCallback(
     async (activeUser: PublicUser & { isDemoAccount: boolean }) => {
+      // Cancel any prior in-flight workspace fetch to prevent stale-response races
+      workspaceAbortRef.current?.abort();
+      const controller = new AbortController();
+      workspaceAbortRef.current = controller;
+      const { signal } = controller;
+
       setLoadingData(true);
       setGlobalError(null);
       try {
-        const notifRes = await api.getNotifications();
-        setNotifications(notifRes.notifications);
-        setNotifUnreadCount(notifRes.unreadCount);
-        setNotifPreferences(notifRes.preferences);
-
         if (activeUser.role === 'SUPER_ADMIN') {
+          const notifRes = await api.getNotifications(undefined, signal);
+          if (signal.aborted) return;
+          setNotifications(notifRes.notifications);
+          setNotifUnreadCount(notifRes.unreadCount);
+          setNotifPreferences(notifRes.preferences);
           setCollege(null);
           setBuildings([]);
           setDepartments([]);
@@ -255,27 +319,28 @@ export default function App() {
           return;
         }
 
-        const [metaRes, issuesRes] = await Promise.all([
-          api.getCollegeMetadata(),
-          api.listIssues(),
+        // Single parallel batch eliminates 3-step sequential request waterfall
+        const isCollegeAdmin = activeUser.role === 'COLLEGE_ADMIN';
+        const [notifRes, metaRes, issuesRes, usersRes, analyticsRes] = await Promise.all([
+          api.getNotifications(undefined, signal),
+          api.getCollegeMetadata(signal),
+          api.listIssues({}, signal),
+          isCollegeAdmin ? api.getCollegeUsers(signal) : Promise.resolve(null),
+          isCollegeAdmin ? api.getAnalytics(signal).catch(() => null) : Promise.resolve(null),
         ]);
+
+        if (signal.aborted) return;
+        setNotifications(notifRes.notifications);
+        setNotifUnreadCount(notifRes.unreadCount);
+        setNotifPreferences(notifRes.preferences);
         setCollege(metaRes.college);
         setBuildings(metaRes.buildings);
         setDepartments(metaRes.departments);
         setIssues(issuesRes.issues);
-
-        if (activeUser.role === 'COLLEGE_ADMIN') {
-          const [usersRes, analyticsRes] = await Promise.all([
-            api.getCollegeUsers(),
-            api.getAnalytics().catch(() => null),
-          ]);
-          setCollegeUsers(usersRes.users);
-          setAdminAnalytics(analyticsRes ? analyticsRes.analytics : null);
-        } else {
-          setCollegeUsers([]);
-          setAdminAnalytics(null);
-        }
-      } catch (err: any) {
+        setCollegeUsers(usersRes ? usersRes.users : []);
+        setAdminAnalytics(analyticsRes ? analyticsRes.analytics : null);
+      } catch (err: unknown) {
+        if (signal.aborted || isAbortError(err)) return;
         if (err instanceof ApiError && err.status === 401) {
           setAuthToken(null);
           clearWorkspaceState();
@@ -285,9 +350,11 @@ export default function App() {
           pushToast('Your session expired. Please sign in again.', 'info');
           return;
         }
-        setGlobalError(err?.message || 'Failed to load workspace data.');
+        setGlobalError(getErrorMessage(err, 'Failed to load workspace data.'));
       } finally {
-        setLoadingData(false);
+        if (!signal.aborted) {
+          setLoadingData(false);
+        }
       }
     },
     [clearWorkspaceState, pushToast]
@@ -401,12 +468,23 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     loadWorkspaceData(user);
+    let active = true;
     if (user.isDemoAccount) {
       api
         .getDemoPersonas()
-        .then((r) => setDemoPersonas(r.personas))
-        .catch(() => {});
+        .then((r) => {
+          if (active) setDemoPersonas(r.personas);
+        })
+        .catch((err: unknown) => {
+          if (active && !isAbortError(err)) {
+            console.warn('[CampusPulse] Failed to load demo personas:', getErrorMessage(err));
+          }
+        });
     }
+    return () => {
+      active = false;
+      workspaceAbortRef.current?.abort();
+    };
   }, [user, loadWorkspaceData]);
 
   // Reset pagination whenever filters or sort order change
@@ -513,8 +591,8 @@ export default function App() {
         `Switched demo session to ${res.user.name} (${formatRole(res.user.role)}).`,
         'success'
       );
-    } catch (err: any) {
-      const msg = err?.message || 'Unable to switch demo persona.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Unable to switch demo persona.');
       setGlobalError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -541,6 +619,8 @@ export default function App() {
     setCurrentPage(1);
   }
 
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+
   const hasActiveFilters =
     searchQuery.trim() !== '' ||
     statusFilter !== 'ALL' ||
@@ -552,6 +632,7 @@ export default function App() {
     onlyTeaching;
 
   const filteredAndSortedIssues = useMemo(() => {
+    const normalizedQuery = deferredSearchQuery.trim().toLowerCase();
     const filtered = issues.filter((item) => {
       if (statusFilter !== 'ALL' && item.status !== statusFilter) return false;
       if (priorityFilter !== 'ALL' && item.priority !== priorityFilter) return false;
@@ -560,20 +641,19 @@ export default function App() {
       if (departmentFilter !== 'ALL' && item.assignedDepartmentId !== departmentFilter) return false;
       if (onlyOverdue && !item.isOverdue) return false;
       if (onlyTeaching && !item.affectsTeaching) return false;
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
+      if (normalizedQuery) {
         const hay =
           `${item.issueId} ${item.title} ${item.description} ${item.buildingName} ${item.locationDetails}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        if (!hay.includes(normalizedQuery)) return false;
       }
       return true;
     });
 
-    return [...filtered].sort((a, b) => {
+    filtered.sort((a, b) => {
       if (sortBy === 'priority_desc') {
         const diff = PRIORITY_WEIGHT[b.priority] - PRIORITY_WEIGHT[a.priority];
         if (diff !== 0) return diff;
-        return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+        return b.updatedAt.localeCompare(a.updatedAt);
       }
       if (sortBy === 'status_asc') {
         return a.status.localeCompare(b.status);
@@ -581,8 +661,9 @@ export default function App() {
       if (sortBy === 'title_asc') {
         return a.title.localeCompare(b.title);
       }
-      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+      return b.updatedAt.localeCompare(a.updatedAt);
     });
+    return filtered;
   }, [
     issues,
     statusFilter,
@@ -592,7 +673,7 @@ export default function App() {
     departmentFilter,
     onlyOverdue,
     onlyTeaching,
-    searchQuery,
+    deferredSearchQuery,
     sortBy,
   ]);
 
@@ -611,21 +692,43 @@ export default function App() {
   const unreadCount = notifUnreadCount;
 
   const stats = useMemo(() => {
-    const closed = new Set(['RESOLVED', 'CONFIRMED_CLOSED', 'REJECTED', 'CANCELLED']);
-    const pendingSet = new Set(['REPORTED', 'UNDER_REVIEW', 'ASSIGNED', 'REOPENED']);
     const total = issues.length;
-    const open = issues.filter((i) => !closed.has(i.status)).length;
-    const pending = issues.filter((i) => pendingSet.has(i.status)).length;
-    const inProgress = issues.filter((i) => i.status === 'IN_PROGRESS').length;
-    const overdue = issues.filter((i) => i.isOverdue).length;
-    const criticalOrHigh = issues.filter(
-      (i) => !closed.has(i.status) && (i.priority === 'CRITICAL' || i.priority === 'HIGH')
-    ).length;
-    const teachingOpen = issues.filter((i) => !closed.has(i.status) && i.affectsTeaching).length;
-    const awaitingConfirm = issues.filter((i) => i.status === 'RESOLVED').length;
-    const resolvedOrClosed = issues.filter(
-      (i) => i.status === 'RESOLVED' || i.status === 'CONFIRMED_CLOSED'
-    ).length;
+    let open = 0;
+    let pending = 0;
+    let inProgress = 0;
+    let overdue = 0;
+    let criticalOrHigh = 0;
+    let teachingOpen = 0;
+    let awaitingConfirm = 0;
+    let resolvedOrClosed = 0;
+
+    for (let idx = 0; idx < total; idx += 1) {
+      const item = issues[idx];
+      const isClosed = CLOSED_ISSUE_STATUSES.has(item.status);
+      if (!isClosed) {
+        open += 1;
+        if (item.priority === 'CRITICAL' || item.priority === 'HIGH') {
+          criticalOrHigh += 1;
+        }
+        if (item.affectsTeaching) {
+          teachingOpen += 1;
+        }
+      }
+      if (PENDING_ISSUE_STATUSES.has(item.status)) {
+        pending += 1;
+      } else if (item.status === 'IN_PROGRESS') {
+        inProgress += 1;
+      } else if (item.status === 'RESOLVED') {
+        awaitingConfirm += 1;
+        resolvedOrClosed += 1;
+      } else if (item.status === 'CONFIRMED_CLOSED') {
+        resolvedOrClosed += 1;
+      }
+      if (item.isOverdue) {
+        overdue += 1;
+      }
+    }
+
     const resolutionRate = total > 0 ? Math.round((resolvedOrClosed / total) * 100) : 0;
     return {
       total,
@@ -649,17 +752,28 @@ export default function App() {
     );
   }
 
-  // Public Homepage & Auth Gateway before login
+  // Public Homepage & Auth Gateway before login (lazy-loaded chunks)
   if (!user) {
-    if (unauthView === 'landing') {
-      return <LandingPage onOpenAuth={openAuth} />;
-    }
     return (
-      <AuthGateway
-        initialTab={authInitialTab}
-        onBackToHome={backToLanding}
-        onAuthenticated={handleAuthenticated}
-      />
+      <ErrorBoundary fallbackTitle="Unable to load page">
+        <Suspense
+          fallback={
+            <div className="min-h-screen bg-[#F7F9F8] dark:bg-[#101815] flex items-center justify-center">
+              <AppLoadingScreen label="Loading CampusPulse..." />
+            </div>
+          }
+        >
+          {unauthView === 'landing' ? (
+            <LandingPage onOpenAuth={openAuth} />
+          ) : (
+            <AuthGateway
+              initialTab={authInitialTab}
+              onBackToHome={backToLanding}
+              onAuthenticated={handleAuthenticated}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
     );
   }
 
@@ -668,7 +782,7 @@ export default function App() {
   const navItems: {
     id: ActiveView;
     label: string;
-    icon: React.ComponentType<any>;
+    icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
     show: boolean;
   }[] = [
     {
@@ -1210,25 +1324,29 @@ export default function App() {
             </div>
           </header>
 
-          {/* Smart Notification Center */}
-          <NotificationCenter
-            open={notifOpen}
-            onClose={() => setNotifOpen(false)}
-            userRole={user.role}
-            notifications={notifications}
-            unreadCount={unreadCount}
-            preferences={notifPreferences}
-            onOpenIssue={(id) => openIssue(id)}
-            onOpenPreventive={() => {
-              setNotifOpen(false);
-              applyAuthRoute({ view: 'preventive' }, user.role, 'push');
-            }}
-            onUpdated={({ notifications: nextList, unreadCount: nextUnread, preferences: nextPrefs }) => {
-              setNotifications(nextList);
-              setNotifUnreadCount(nextUnread);
-              setNotifPreferences(nextPrefs);
-            }}
-          />
+          {/* Smart Notification Center (lazy-loaded on open) */}
+          {notifOpen && (
+            <Suspense fallback={null}>
+              <NotificationCenter
+                open={notifOpen}
+                onClose={() => setNotifOpen(false)}
+                userRole={user.role}
+                notifications={notifications}
+                unreadCount={unreadCount}
+                preferences={notifPreferences}
+                onOpenIssue={(id) => openIssue(id)}
+                onOpenPreventive={() => {
+                  setNotifOpen(false);
+                  applyAuthRoute({ view: 'preventive' }, user.role, 'push');
+                }}
+                onUpdated={({ notifications: nextList, unreadCount: nextUnread, preferences: nextPrefs }) => {
+                  setNotifications(nextList);
+                  setNotifUnreadCount(nextUnread);
+                  setNotifPreferences(nextPrefs);
+                }}
+              />
+            </Suspense>
+          )}
 
           {/* Main Content Area */}
           <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-7xl w-full mx-auto space-y-6">
@@ -1243,94 +1361,103 @@ export default function App() {
             {isInitialWorkspaceLoad ? (
               <AppLoadingScreen label="Loading CampusPulse workspace..." />
             ) : (
-              <>
-                {activeView === 'super_admin' && user.role === 'SUPER_ADMIN' && (
-                  <SuperAdminConsole isDemoAccount={user.isDemoAccount} />
-                )}
+              <ErrorBoundary
+                key={`${activeView}-${selectedIssueId || 'root'}`}
+                fallbackTitle="Unable to render this workspace view"
+                onReset={() => loadWorkspaceData(user)}
+              >
+                <Suspense fallback={<LoadingTableSkeleton rows={6} />}>
+                  {activeView === 'super_admin' && user.role === 'SUPER_ADMIN' && (
+                    <SuperAdminConsole isDemoAccount={user.isDemoAccount} />
+                  )}
 
-                {activeView === 'report' && user.role !== 'SUPER_ADMIN' && (
-                  <ReportIssueForm
-                    key={reportCategory || 'default'}
-                    role={user.role}
-                    college={college}
-                    buildings={buildings}
-                    initialCategory={reportCategory}
-                    onSubmitted={() => loadWorkspaceData(user)}
-                    onViewIssue={(id) => openIssue(id)}
-                  />
-                )}
-
-                {activeView === 'preventive' &&
-                  (user.role === 'COLLEGE_ADMIN' || user.role === 'MAINTENANCE') && (
-                    <PreventiveMaintenanceView
-                      currentUser={user}
+                  {activeView === 'report' && user.role !== 'SUPER_ADMIN' && (
+                    <ReportIssueForm
+                      key={reportCategory || 'default'}
+                      role={user.role}
                       college={college}
                       buildings={buildings}
+                      initialCategory={reportCategory}
+                      onSubmitted={() => loadWorkspaceData(user)}
+                      onViewIssue={(id) => openIssue(id)}
+                    />
+                  )}
+
+                  {activeView === 'preventive' &&
+                    (user.role === 'COLLEGE_ADMIN' || user.role === 'MAINTENANCE') && (
+                      <PreventiveMaintenanceView
+                        currentUser={user}
+                        college={college}
+                        buildings={buildings}
+                        departments={departments}
+                        technicians={technicians}
+                        prefillPattern={prefillPmPattern}
+                        onClearPrefill={() => setPrefillPmPattern(null)}
+                        onNotificationsChanged={() => {
+                          api
+                            .getNotifications()
+                            .then((res) => {
+                              setNotifications(res.notifications);
+                              setNotifUnreadCount(res.unreadCount);
+                              setNotifPreferences(res.preferences);
+                            })
+                            .catch((err: unknown) => {
+                              console.warn('[CampusPulse] Notification refresh failed:', getErrorMessage(err));
+                            });
+                        }}
+                      />
+                    )}
+
+                  {activeView === 'analytics' && user.role === 'COLLEGE_ADMIN' && (
+                    <AnalyticsView
+                      initialAnalytics={adminAnalytics}
+                      buildings={buildings}
                       departments={departments}
-                      technicians={technicians}
-                      prefillPattern={prefillPmPattern}
-                      onClearPrefill={() => setPrefillPmPattern(null)}
-                      onNotificationsChanged={() => {
-                        api
-                          .getNotifications()
-                          .then((res) => {
-                            setNotifications(res.notifications);
-                            setNotifUnreadCount(res.unreadCount);
-                            setNotifPreferences(res.preferences);
-                          })
-                          .catch(() => {});
+                      onOpenIssue={(id) => openIssue(id)}
+                      onScheduleFromPattern={(pattern) => {
+                        setPrefillPmPattern(pattern);
+                        applyAuthRoute({ view: 'preventive' }, user.role, 'push');
                       }}
                     />
                   )}
 
-                {activeView === 'analytics' && user.role === 'COLLEGE_ADMIN' && (
-                  <AnalyticsView
-                    buildings={buildings}
-                    departments={departments}
-                    onOpenIssue={(id) => openIssue(id)}
-                    onScheduleFromPattern={(pattern) => {
-                      setPrefillPmPattern(pattern);
-                      applyAuthRoute({ view: 'preventive' }, user.role, 'push');
-                    }}
-                  />
-                )}
+                  {activeView === 'college_settings' &&
+                    user.role === 'COLLEGE_ADMIN' &&
+                    (college ? (
+                      <CollegeManagementView
+                        college={college}
+                        buildings={buildings}
+                        departments={departments}
+                        users={collegeUsers}
+                        onRefresh={() => loadWorkspaceData(user)}
+                      />
+                    ) : (
+                      <LoadingTableSkeleton rows={5} />
+                    ))}
 
-                {activeView === 'college_settings' &&
-                  user.role === 'COLLEGE_ADMIN' &&
-                  (college ? (
-                    <CollegeManagementView
-                      college={college}
-                      buildings={buildings}
+                  {activeView === 'profile' && (
+                    <ProfileSettingsView
+                      user={user}
                       departments={departments}
-                      users={collegeUsers}
-                      onRefresh={() => loadWorkspaceData(user)}
+                      notificationPreferences={notifPreferences}
+                      onUserUpdated={(updated) => setUser(updated)}
+                      onNotificationPreferencesUpdated={(nextPrefs) => setNotifPreferences(nextPrefs)}
                     />
-                  ) : (
-                    <LoadingTableSkeleton rows={5} />
-                  ))}
+                  )}
 
-                {activeView === 'profile' && (
-                  <ProfileSettingsView
-                    user={user}
-                    departments={departments}
-                    notificationPreferences={notifPreferences}
-                    onUserUpdated={(updated) => setUser(updated)}
-                    onNotificationPreferencesUpdated={(nextPrefs) => setNotifPreferences(nextPrefs)}
-                  />
-                )}
-
-                {activeView === 'issue_detail' && selectedIssueId && (
-                  <IssueDetailView
-                    issueId={selectedIssueId}
-                    currentUser={user}
-                    college={college}
-                    departments={departments}
-                    technicians={technicians}
-                    onBack={() => applyAuthRoute({ view: 'dashboard' }, user.role, 'push')}
-                    onUpdated={() => loadWorkspaceData(user)}
-                    onSelectIssue={(id) => openIssue(id)}
-                  />
-                )}
+                  {activeView === 'issue_detail' && selectedIssueId && (
+                    <IssueDetailView
+                      issueId={selectedIssueId}
+                      currentUser={user}
+                      college={college}
+                      departments={departments}
+                      technicians={technicians}
+                      onBack={() => applyAuthRoute({ view: 'dashboard' }, user.role, 'push')}
+                      onUpdated={() => loadWorkspaceData(user)}
+                      onSelectIssue={(id) => openIssue(id)}
+                    />
+                  )}
+                </Suspense>
 
                 {activeView === 'dashboard' && user.role !== 'SUPER_ADMIN' && (
                   <div className="space-y-6 cp-enter">
@@ -1874,17 +2001,21 @@ export default function App() {
                     )}
                   </div>
                 )}
-              </>
+              </ErrorBoundary>
             )}
           </main>
         </div>
       </div>
 
-      <CampusAssistantPanel
-        open={assistantOpen}
-        onClose={() => setAssistantOpen(false)}
-        user={user}
-      />
+      {assistantOpen && (
+        <Suspense fallback={null}>
+          <CampusAssistantPanel
+            open={assistantOpen}
+            onClose={() => setAssistantOpen(false)}
+            user={user}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

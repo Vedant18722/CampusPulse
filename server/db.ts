@@ -294,5 +294,19 @@ export function createDatabase(dbPath: string): AppDatabase {
   ensureColumn('colleges', 'details_json', 'TEXT');
   ensureColumn('notifications', 'category', "TEXT NOT NULL DEFAULT 'STATUS_UPDATE'");
 
+  // Targeted composite indexes for hot query paths (non-destructive, idempotent)
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_colleges_logo ON colleges(logo_filename);
+    CREATE INDEX IF NOT EXISTS idx_issues_college_updated ON issues(college_id, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_issues_college_created ON issues(college_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_issues_college_reporter_created ON issues(college_id, reporter_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_issues_college_building_status ON issues(college_id, building_id, status);
+    CREATE INDEX IF NOT EXISTS idx_users_college_role_name ON users(college_id, role, name);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_notifications_user_read_created ON notifications(user_id, read, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+    CREATE INDEX IF NOT EXISTS idx_history_college_newval ON issue_history(college_id, new_value);
+  `);
+
   return db;
 }

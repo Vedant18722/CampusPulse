@@ -28,6 +28,7 @@ import {
 } from '../shared/types';
 import { validatePriorityThresholds } from '../shared/validation';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import {
   AuthorizedImage,
@@ -136,8 +137,8 @@ export function CollegeManagementView({
     try {
       const res = await api.getCollegeJoinRequests();
       setJoinRequests(res.requests);
-    } catch (err: any) {
-      setError(err?.message || 'Unable to load college join requests.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to load college join requests.'));
     } finally {
       setLoadingRequests(false);
     }
@@ -165,8 +166,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save college profile.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to save college profile.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -195,8 +196,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to upload college logo.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to upload college logo.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -215,8 +216,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'info');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to remove logo.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to remove logo.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -237,8 +238,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to add building.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to add building.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -260,8 +261,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update building.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update building.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -278,8 +279,8 @@ export function CollegeManagementView({
       setPendingDeleteBuilding(null);
       pushToast('Building removed.', 'info');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to delete building.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to delete building.');
       setError(msg);
       pushToast(msg, 'error');
       setPendingDeleteBuilding(null);
@@ -301,8 +302,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to add department.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to add department.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -324,8 +325,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update department.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update department.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -342,8 +343,8 @@ export function CollegeManagementView({
       setPendingDeleteDepartment(null);
       pushToast('Department removed.', 'info');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to delete department.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to delete department.');
       setError(msg);
       pushToast(msg, 'error');
       setPendingDeleteDepartment(null);
@@ -363,8 +364,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save issue categories.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to save issue categories.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -392,8 +393,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to create user.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to create user.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -410,8 +411,8 @@ export function CollegeManagementView({
       pushToast(`User status updated to ${nextStatus}.`, 'success');
       setPendingSuspendUser(null);
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to update user status.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to update user status.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -436,8 +437,8 @@ export function CollegeManagementView({
       if (decision === 'APPROVED') {
         onRefresh();
       }
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to review join request.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to review join request.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -461,8 +462,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save priority settings.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to save priority settings.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -481,8 +482,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Failed to save escalation settings.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Failed to save escalation settings.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -503,8 +504,8 @@ export function CollegeManagementView({
       setSuccess(msg);
       pushToast(msg, 'success');
       onRefresh();
-    } catch (err: any) {
-      const msg = err?.message || 'Escalation sweep failed.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Escalation sweep failed.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -1093,7 +1094,7 @@ export function CollegeManagementView({
               />
               <select
                 value={uRole}
-                onChange={(e) => setURole(e.target.value as any)}
+                onChange={(e) => setURole(e.target.value as 'STUDENT' | 'FACULTY' | 'MAINTENANCE' | 'COLLEGE_ADMIN')}
                 aria-label="User role"
                 className={INPUT_CLASS}
               >

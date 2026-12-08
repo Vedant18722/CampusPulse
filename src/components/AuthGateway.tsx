@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, type DemoPersona, type HealthInfo, setAuthToken } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { ThemeToggle } from '../lib/theme';
 import type {
   JoinRequestStatusView,
@@ -143,9 +144,10 @@ export function AuthGateway({
     } else if (initialTab === 'demo') {
       setTab('login');
       setDemoHighlighted(true);
-      setTimeout(() => {
+      const timer = window.setTimeout(() => {
         demoSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       }, 80);
+      return () => window.clearTimeout(timer);
     } else {
       setTab('login');
       setDemoHighlighted(false);
@@ -246,10 +248,10 @@ export function AuthGateway({
       });
       setSelectedCollege(res.college);
       setRegDepartmentId('');
-    } catch (err: any) {
+    } catch (err: unknown) {
       setCodeValidation({
         status: 'invalid',
-        message: err?.message || 'Institution code could not be verified.',
+        message: getErrorMessage(err, 'Institution code could not be verified.'),
       });
     } finally {
       setValidatingCode(false);
@@ -297,8 +299,8 @@ export function AuthGateway({
       setAuthToken(res.token);
       pushToast(`Signed in as ${res.user.name}.`, 'success');
       onAuthenticated(res.user);
-    } catch (err: any) {
-      setError(err?.message || 'Sign in failed.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Sign in failed.'));
     } finally {
       setBusy(false);
     }
@@ -347,8 +349,8 @@ export function AuthGateway({
       setAuthToken(res.token);
       pushToast(`Welcome to CampusPulse, ${res.user.name}.`, 'success');
       onAuthenticated(res.user);
-    } catch (err: any) {
-      setError(err?.message || 'Registration failed.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Registration failed.'));
     } finally {
       setBusy(false);
     }
@@ -410,8 +412,8 @@ export function AuthGateway({
       setJrNotes('');
       setJrAcceptTerms(false);
       pushToast('College join request submitted for administrator review.', 'success');
-    } catch (err: any) {
-      setError(err?.message || 'Unable to submit join request.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to submit join request.'));
     } finally {
       setBusy(false);
     }
@@ -428,8 +430,8 @@ export function AuthGateway({
     try {
       const res = await api.checkJoinRequestStatus(statusEmail);
       setStatusResults(res.requests);
-    } catch (err: any) {
-      setError(err?.message || 'Unable to look up join request status.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to look up join request status.'));
     } finally {
       setCheckingStatus(false);
     }
@@ -489,8 +491,8 @@ export function AuthGateway({
       setOnbNotes('');
       setOnbAcceptTerms(false);
       pushToast('Institution onboarding request submitted for Platform Super Admin review.', 'success');
-    } catch (err: any) {
-      setError(err?.message || 'Unable to submit onboarding request.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to submit onboarding request.'));
     } finally {
       setBusy(false);
     }
@@ -528,8 +530,8 @@ export function AuthGateway({
       setAuthToken(res.token);
       pushToast('Production Platform Super Admin initialized.', 'success');
       onAuthenticated(res.user);
-    } catch (err: any) {
-      setError(err?.message || 'Platform Super Admin initialization failed.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Platform Super Admin initialization failed.'));
     } finally {
       setBusy(false);
     }
@@ -543,8 +545,8 @@ export function AuthGateway({
       setAuthToken(res.token);
       pushToast(`Entered Demo Sandbox as ${res.user.name}.`, 'info');
       onAuthenticated(res.user);
-    } catch (err: any) {
-      setError(err?.message || 'Unable to start demo session.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to start demo session.'));
     } finally {
       setBusy(false);
     }

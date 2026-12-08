@@ -24,6 +24,7 @@ import {
   type PublicUser,
 } from '../shared/types';
 import { api } from '../lib/api';
+import { getErrorMessage } from '../lib/errors';
 import { useToast } from './ToastProvider';
 import {
   AuthorizedImage,
@@ -128,8 +129,8 @@ export function IssueDetailView({
       } else {
         setNoteKind('WORK_NOTE');
       }
-    } catch (err: any) {
-      setError(err?.message || 'Unable to load issue details.');
+    } catch (err: unknown) {
+      setError(getErrorMessage(err, 'Unable to load issue details.'));
     } finally {
       setLoading(false);
     }
@@ -166,8 +167,8 @@ export function IssueDetailView({
       setAdminOverrideReason('');
       setNoteText('');
       onUpdated();
-    } catch (err: any) {
-      const msg = err?.message || 'Action failed.';
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Action failed.');
       setError(msg);
       pushToast(msg, 'error');
     } finally {
@@ -457,7 +458,7 @@ export function IssueDetailView({
                   <select
                     aria-label="Note type"
                     value={noteKind}
-                    onChange={(e) => setNoteKind(e.target.value as any)}
+                    onChange={(e) => setNoteKind(e.target.value as 'WORK_NOTE' | 'CLARIFICATION' | 'INFO_REQUESTED')}
                     className="px-3 py-1.5 text-xs rounded-lg border border-[#CBD6D0] dark:border-[#2C3E35] bg-white dark:bg-[#101815] text-[#17231D] dark:text-[#F0F5F2]"
                   >
                     {(isAssignedTech || isAdmin) && <option value="WORK_NOTE">Work Note</option>}

@@ -211,6 +211,7 @@ export function AuthorizedImage({
       src={src}
       alt={alt}
       loading="lazy"
+      decoding="async"
       referrerPolicy="no-referrer"
       className={className}
     />

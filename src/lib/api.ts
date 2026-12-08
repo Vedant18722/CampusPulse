@@ -33,7 +33,14 @@ import type {
 // Session persistence across refreshes is provided by the server's HttpOnly session cookie.
 let authToken: string | null = null;
 
+// Bounded, strictly session-scoped protected image blob cache (cleared on logout/account switch)
+const MAX_CACHED_IMAGES = 40;
+const protectedImageCache = new Map<string, Promise<Blob>>();
+
 export function setAuthToken(token: string | null) {
+  if (token !== authToken) {
+    protectedImageCache.clear();
+  }
   authToken = token;
 }
 
@@ -49,25 +56,60 @@ export class ApiError extends Error {
   }
 }
 
-async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const headers = new Headers(init.headers || {});
+interface ApiRequestOptions extends RequestInit {
+  timeoutMs?: number;
+}
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const AI_TIMEOUT_MS = 35_000;
+
+async function apiRequest<T>(path: string, init: ApiRequestOptions = {}): Promise<T> {
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...fetchInit } = init;
+  const headers = new Headers(fetchInit.headers || {});
   headers.set('X-Requested-With', 'CampusPulse');
   if (authToken) {
     headers.set('Authorization', `Bearer ${authToken}`);
   }
-  if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
+  if (!(fetchInit.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  const timer = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
 
   let res: Response;
   try {
     res = await fetch(path, {
-      ...init,
+      ...fetchInit,
       credentials: 'include',
       headers,
+      signal: controller.signal,
     });
-  } catch {
+  } catch (err: unknown) {
+    if (externalSignal?.aborted && !timedOut) {
+      throw err;
+    }
+    if (timedOut) {
+      throw new ApiError('The server took too long to respond. Please try again.', 408);
+    }
     throw new ApiError('Unable to connect to the server. Please check your connection and try again.', 0);
+  } finally {
+    globalThis.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
   }
 
   const contentType = res.headers.get('content-type') || '';
@@ -79,10 +121,11 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
   }
 
   if (!res.ok) {
-    const msg =
-      typeof data === 'object' && data && 'error' in data
-        ? String((data as any).error)
-        : `Request failed with status ${res.status}`;
+    const errorRecord =
+      typeof data === 'object' && data !== null && 'error' in data
+        ? (data as { error?: unknown }).error
+        : null;
+    const msg = errorRecord ? String(errorRecord) : `Request failed with status ${res.status}`;
     throw new ApiError(msg, res.status);
   }
   return data as T;
@@ -199,7 +242,8 @@ export const api = {
 
   logout: () => apiRequest<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
 
-  me: () => apiRequest<{ user: PublicUser & { isDemoAccount: boolean } }>('/api/auth/me'),
+  me: (signal?: AbortSignal) =>
+    apiRequest<{ user: PublicUser & { isDemoAccount: boolean } }>('/api/auth/me', { signal }),
 
   updateProfile: (body: { name: string; departmentId?: string | null }) =>
     apiRequest<{ user: PublicUser & { isDemoAccount: boolean } }>('/api/auth/profile', {
@@ -266,8 +310,11 @@ export const api = {
   getPlatformAuditLogs: () => apiRequest<{ logs: PlatformAuditLog[] }>('/api/super-admin/audit-logs'),
 
   // College Metadata & Management
-  getCollegeMetadata: () =>
-    apiRequest<{ college: College; buildings: Building[]; departments: Department[] }>('/api/college/metadata'),
+  getCollegeMetadata: (signal?: AbortSignal) =>
+    apiRequest<{ college: College; buildings: Building[]; departments: Department[] }>(
+      '/api/college/metadata',
+      { signal }
+    ),
 
   addBuilding: (body: { name: string; locationDetails: string }) =>
     apiRequest<{ building: Building }>('/api/college/buildings', {
@@ -341,7 +388,8 @@ export const api = {
       body: JSON.stringify(settings),
     }),
 
-  getCollegeUsers: () => apiRequest<{ users: PublicUser[] }>('/api/college/users'),
+  getCollegeUsers: (signal?: AbortSignal) =>
+    apiRequest<{ users: PublicUser[] }>('/api/college/users', { signal }),
 
   createCollegeUser: (body: {
     name: string;
@@ -380,7 +428,10 @@ export const api = {
     }),
 
   // Issues
-  listIssues: (filters: Record<string, string | boolean | undefined> = {}) => {
+  listIssues: (
+    filters: Record<string, string | boolean | undefined> = {},
+    signal?: AbortSignal
+  ) => {
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(filters)) {
       if (v !== undefined && v !== '' && v !== 'ALL') {
@@ -388,7 +439,7 @@ export const api = {
       }
     }
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return apiRequest<{ issues: IssueRecord[] }>(`/api/issues${suffix}`);
+    return apiRequest<{ issues: IssueRecord[] }>(`/api/issues${suffix}`, { signal });
   },
 
   getIssue: (issueId: string) => apiRequest<{ issue: IssueRecord }>(`/api/issues/${issueId}`),
@@ -481,10 +532,14 @@ export const api = {
   escalateOverdue: () => apiRequest<{ escalatedCount: number }>('/api/issues/escalate-overdue', { method: 'POST' }),
 
   // Analytics, Insights & Advanced Reporting
-  getAnalytics: () => apiRequest<{ analytics: AnalyticsSummary }>('/api/analytics/overview'),
+  getAnalytics: (signal?: AbortSignal) =>
+    apiRequest<{ analytics: AnalyticsSummary }>('/api/analytics/overview', { signal }),
 
   generateAiInsights: () =>
-    apiRequest<{ insights: AdminInsightResponse }>('/api/analytics/ai-insights', { method: 'POST' }),
+    apiRequest<{ insights: AdminInsightResponse }>('/api/analytics/ai-insights', {
+      method: 'POST',
+      timeoutMs: AI_TIMEOUT_MS,
+    }),
 
   getReportPreview: (filters: ReportFilterParams = {}) => {
     const qs = new URLSearchParams();
@@ -567,6 +622,7 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify({ message }),
+        timeoutMs: AI_TIMEOUT_MS,
       }
     ),
 
@@ -632,10 +688,13 @@ export const api = {
     }),
 
   // Smart Notification Center
-  getNotifications: (filters?: {
-    unreadOnly?: boolean;
-    category?: NotificationCategory | 'ALL';
-  }) => {
+  getNotifications: (
+    filters?: {
+      unreadOnly?: boolean;
+      category?: NotificationCategory | 'ALL';
+    },
+    signal?: AbortSignal
+  ) => {
     const qs = new URLSearchParams();
     if (filters?.unreadOnly) qs.set('unreadOnly', 'true');
     if (filters?.category && filters.category !== 'ALL') qs.set('category', filters.category);
@@ -644,7 +703,7 @@ export const api = {
       notifications: NotificationRecord[];
       unreadCount: number;
       preferences: NotificationPreferences;
-    }>(`/api/notifications${suffix}`);
+    }>(`/api/notifications${suffix}`, { signal });
   },
 
   getNotificationPreferences: () =>
@@ -662,23 +721,41 @@ export const api = {
   markAllNotificationsRead: () =>
     apiRequest<{ ok: boolean }>('/api/notifications/read-all', { method: 'POST' }),
 
-  // Authorized protected image blob loader
+  // Authorized protected image blob loader with session-scoped deduplication cache
   fetchProtectedImage: async (filename: string): Promise<string> => {
-    const headers: Record<string, string> = { 'X-Requested-With': 'CampusPulse' };
-    if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
-    let res: Response;
-    try {
-      res = await fetch(`/api/uploads/${encodeURIComponent(filename)}`, {
-        credentials: 'include',
-        headers,
+    let blobPromise = protectedImageCache.get(filename);
+    if (!blobPromise) {
+      const headers: Record<string, string> = { 'X-Requested-With': 'CampusPulse' };
+      if (authToken) headers['Authorization'] = `Bearer ${authToken}`;
+      blobPromise = (async () => {
+        let res: Response;
+        try {
+          res = await fetch(`/api/uploads/${encodeURIComponent(filename)}`, {
+            credentials: 'include',
+            headers,
+          });
+        } catch {
+          throw new ApiError('Unable to connect to the server to load image.', 0);
+        }
+        if (!res.ok) {
+          throw new ApiError('Unable to load protected attachment.', res.status);
+        }
+        return res.blob();
+      })();
+
+      if (protectedImageCache.size >= MAX_CACHED_IMAGES) {
+        const oldestKey = protectedImageCache.keys().next().value;
+        if (oldestKey !== undefined) protectedImageCache.delete(oldestKey);
+      }
+      protectedImageCache.set(filename, blobPromise);
+      blobPromise.catch(() => {
+        if (protectedImageCache.get(filename) === blobPromise) {
+          protectedImageCache.delete(filename);
+        }
       });
-    } catch {
-      throw new ApiError('Unable to connect to the server to load image.', 0);
     }
-    if (!res.ok) {
-      throw new ApiError('Unable to load protected attachment.', res.status);
-    }
-    const blob = await res.blob();
+
+    const blob = await blobPromise;
     return URL.createObjectURL(blob);
   },
 };

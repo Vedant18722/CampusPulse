@@ -1,6 +1,11 @@
 import crypto from 'node:crypto';
 import type { AppDatabase } from './db.ts';
-import { DEFAULT_PRIORITY_CONFIG } from '../src/shared/types.ts';
+import {
+  DEFAULT_PRIORITY_CONFIG,
+  type IssueCategory,
+  type IssuePriority,
+  type IssueStatus,
+} from '../src/shared/types.ts';
 import { calculateSlaDueIso, evaluateDeterministicPriority } from './rules/priorityEngine.ts';
 import { hashPassword } from './services/security.ts';
 
@@ -270,14 +275,14 @@ export function seedDemoEnvironment(db: AppDatabase): void {
       reporterId: string;
       title: string;
       description: string;
-      category: any;
+      category: IssueCategory;
       buildingId: string;
       locationDetails: string;
       affectedPeople: number;
       affectsTeaching: boolean;
       safetyFlag: boolean;
-      reportedSeverity: any;
-      status: any;
+      reportedSeverity: IssuePriority;
+      status: IssueStatus;
       assignedDepartmentId?: string | null;
       assignedTo?: string | null;
       resolutionNotes?: string | null;
