@@ -1,0 +1,6 @@
+{
+  "name": "CampusPulse AI",
+  "description": "Multi-College Intelligent Campus Operations Platform — Making Every Campus Smarter, Faster and More Responsive.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
